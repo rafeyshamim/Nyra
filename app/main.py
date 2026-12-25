@@ -9,10 +9,11 @@ from app.database.session import init_db
 from fastapi.responses import HTMLResponse
 from pathlib import Path
 
+from app.api.body_limit import BodySizeLimitMiddleware
 from app.api.routes_health import router as health_router
 from app.api.routes_whatsapp import router as whatsapp_router
 from app.api.routes_telephony import router as telephony_router
-from app.api.routes_dashboard import router as dashboard_router
+from app.api.routes_dashboard import login_router, router as dashboard_router
 
 
 @asynccontextmanager
@@ -38,19 +39,30 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+
+def configure_cors(target: FastAPI, allowed_origins: str) -> None:
+    """Allow the configured origins; without any, browsers enforce same-origin access."""
+    origins = [origin.strip().rstrip("/") for origin in allowed_origins.split(",") if origin.strip()]
+    if not origins:
+        return
+    target.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials="*" not in origins,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+
+app.add_middleware(BodySizeLimitMiddleware)
+configure_cors(app, settings.cors_allowed_origins)
 
 # Register routers
 app.include_router(health_router)
 app.include_router(whatsapp_router)
 app.include_router(telephony_router)
+app.include_router(login_router)
 app.include_router(dashboard_router)
 
 

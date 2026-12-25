@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     sip_server_host: str = "192.168.1.100"
     sip_server_port: int = 5060
     sip_extension: str = "1001"
-    sip_password: str = "change_this_password"
+    sip_password: str = ""
     sip_media_encoding: str = "audio/mulaw"
     sip_media_sample_rate: int = 8000
 
@@ -41,6 +41,13 @@ class Settings(BaseSettings):
     whatsapp_token: str = ""
     whatsapp_phone_id: str = ""
     whatsapp_recipient_number: str = ""
+    whatsapp_verify_token: str = ""  # Free-form string repeated in Meta's webhook setup form
+    whatsapp_app_secret: str = ""  # Meta app secret, used to verify X-Hub-Signature-256
+
+    # Security
+    dashboard_token: str = ""  # Empty: dashboard is reachable from this machine only
+    cors_allowed_origins: str = ""  # Comma-separated; empty means same origin only
+    allow_insecure_webhooks: bool = False  # Development only: accept webhooks when no secret is set
 
     # Public Tunnel URL
     public_base_url: str = "http://localhost:8000"

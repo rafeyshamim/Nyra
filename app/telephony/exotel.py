@@ -71,6 +71,9 @@ class ExotelAgentStreamProvider(TelephonyProvider):
                 raw_audio = base64.b64decode(payload_b64)
                 encoding = data.get("media", {}).get("encoding", "").lower()
                 sample_rate = int(data.get("media", {}).get("sample_rate") or 16000)
+                # A tiny rate would make resampling allocate gigabytes.
+                if not 8000 <= sample_rate <= 48000:
+                    raise ValueError(f"Unsupported sample rate: {sample_rate}")
 
                 # Decode audio format if non-PCM16 or non-16kHz
                 pcm_bytes = decode_audio_to_pcm16_16k(raw_audio, encoding, sample_rate)

@@ -22,12 +22,17 @@ class WhatsAppCommandProcessor:
     """Parses and executes WhatsApp control commands sent by owner."""
 
     def __init__(self, owner_phone: Optional[str] = None):
-        self.owner_phone = owner_phone or settings.whatsapp_recipient_number
+        self._owner_phone = owner_phone
+
+    @property
+    def owner_phone(self) -> str:
+        return self._owner_phone or settings.whatsapp_recipient_number
 
     def is_authorized(self, sender_phone: str) -> bool:
         """Security verification check for incoming WhatsApp command."""
         if not self.owner_phone:
-            return True  # Development mode: allow commands if recipient number not explicitly locked
+            logger.error("Refusing WhatsApp command: WHATSAPP_RECIPIENT_NUMBER (the owner) is not set.")
+            return False
         return sender_phone.replace("+", "").strip() == self.owner_phone.replace("+", "").strip()
 
     async def execute_command(
@@ -37,7 +42,7 @@ class WhatsAppCommandProcessor:
         command_text: str,
     ) -> CommandResponse:
         if not self.is_authorized(sender_phone):
-            logger.warning(f"Unauthorized command attempt from phone: {sender_phone}")
+            logger.warning("Ignored WhatsApp command from a sender that is not the owner.")
             return CommandResponse(
                 success=False,
                 message="Unauthorized sender. Command ignored.",
@@ -45,7 +50,6 @@ class WhatsAppCommandProcessor:
             )
 
         cmd = command_text.strip().upper()
-        logger.info(f"Processing WhatsApp command '{cmd}' from {sender_phone}...")
 
         # 1. CALL BACK command
         if cmd == "CALL BACK":
@@ -110,6 +114,7 @@ class WhatsAppCommandProcessor:
         elif cmd.startswith("REMIND"):
             time_match = re.search(r"REMIND\s+(.+)", cmd, re.IGNORECASE)
             time_str = time_match.group(1).strip() if time_match else "later"
+            time_str = time_str[:100]
 
             task = Task(
                 type="reminder",

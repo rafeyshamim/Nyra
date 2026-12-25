@@ -1,19 +1,24 @@
 import logging
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.session import get_db_session
 from app.llm.client import OllamaLLMProvider
 from app.config.settings import settings
+from app.security import has_dashboard_access
 
 logger = logging.getLogger("nyra.api.health")
 router = APIRouter(tags=["Health"])
 
 
 @router.get("/health")
-async def health_check(db: AsyncSession = Depends(get_db_session)):
+async def health_check(request: Request, db: AsyncSession = Depends(get_db_session)):
     """Health check endpoint checking DB and Ollama connectivity."""
+    # Anonymous callers must not read the setup or trigger LLM work.
+    if not has_dashboard_access(request):
+        return {"status": "online"}
+
     db_status = "healthy"
     try:
         await db.execute(text("SELECT 1"))

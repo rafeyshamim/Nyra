@@ -192,8 +192,8 @@ Nyra/
 │   └── api/
 │       ├── routes_health.py      # GET /health endpoint
 │       ├── routes_telephony.py   # POST /call/* and WS /ws/call
-│       ├── routes_whatsapp.py    # POST /whatsapp/webhook
-│       └── routes_dashboard.py   # GET /dashboard/calls and /metrics
+│       ├── routes_whatsapp.py    # POST /webhooks/whatsapp
+│       └── routes_dashboard.py   # GET /api/dashboard/calls and /stats
 ├── dashboard/
 │   └── templates/
 │       └── index.html            # Local web dashboard UI
@@ -368,6 +368,20 @@ WHATSAPP_PROVIDER=mock
 WHATSAPP_TOKEN=
 WHATSAPP_PHONE_ID=
 WHATSAPP_RECIPIENT_NUMBER=
+# String of your choice, repeated in Meta's webhook setup form
+WHATSAPP_VERIFY_TOKEN=
+# Meta app secret (App settings > Basic); without it incoming messages are rejected
+WHATSAPP_APP_SECRET=
+
+# Security (generate secrets with: python -c "import secrets; print(secrets.token_urlsafe(32))")
+# Required by every telephony webhook; without it they are rejected
+TELEPHONY_WEBHOOK_TOKEN=
+# Login for the dashboard; empty = dashboard only works on http://localhost on this machine
+DASHBOARD_TOKEN=
+# Comma-separated origins allowed to call the API from a browser; empty = same origin only
+CORS_ALLOWED_ORIGINS=
+# Development only: accept webhooks while their secret is not set
+ALLOW_INSECURE_WEBHOOKS=false
 
 # Network
 PUBLIC_BASE_URL=http://localhost:8000
@@ -375,6 +389,24 @@ PUBLIC_BASE_URL=http://localhost:8000
 # Logging  (DEBUG | INFO | WARNING | ERROR)
 LOG_LEVEL=INFO
 ```
+
+### Upgrading
+
+Older versions accepted webhooks, dashboard requests and call streams without authentication. Existing setups need these changes in `.env`:
+
+| If you use | Set |
+|---|---|
+| Any telephony webhook (`/call/incoming`, `/call/status`, `/webhooks/telephony`, `/call/sip/event`) | `TELEPHONY_WEBHOOK_TOKEN`, and send it as the `X-Webhook-Token` header, as `Authorization: Bearer <token>`, or as `?token=<token>` |
+| WhatsApp commands | `WHATSAPP_APP_SECRET` and `WHATSAPP_RECIPIENT_NUMBER` |
+| WhatsApp webhook setup in Meta's console | `WHATSAPP_VERIFY_TOKEN` (previously `WHATSAPP_TOKEN` was used here) |
+| The dashboard from another device or through a tunnel | `DASHBOARD_TOKEN` |
+| A browser app on another origin | `CORS_ALLOWED_ORIGINS` |
+
+The call stream address changed from `/ws/call/{call_id}` to `/ws/call/{call_id}/{token}`. Do not build it yourself: use the URL returned by `/call/incoming` or by the `ringing` event of `/call/sip/event`. It is valid for one connection, started within 2 minutes.
+
+Call summaries are no longer queued when `WHATSAPP_RECIPIENT_NUMBER` is empty; before, they were addressed to the caller.
+
+For local experiments without secrets, set `ALLOW_INSECURE_WEBHOOKS=true`. Never do this on a server that is reachable from the internet.
 
 ---
 
@@ -475,6 +507,9 @@ python -m pytest tests/test_whatsapp.py -v
 | test_whatsapp.py | Outbox worker, Cloud API sender, message queuing |
 | test_telephony.py | FastAPI telephony routes, WebSocket handshake |
 | test_dashboard.py | Dashboard metrics API and call list endpoint |
+| test_security.py | Webhook, dashboard and call stream authentication, input limits |
+
+To run the tests without the speech models, install `requirements-test.txt` instead of `requirements.txt`; `test_stt.py` is then skipped. CI does the same.
 
 ---
 
@@ -484,30 +519,32 @@ python -m pytest tests/test_whatsapp.py -v
 
 | Method | Endpoint | Description |
 |---|---|---|
-| GET | /health | Server status, DB connectivity, Ollama reachability |
+| GET | /health | Server status; DB and Ollama details only with dashboard access |
 
 ### Telephony
 
 | Method | Endpoint | Description |
 |---|---|---|
 | POST | /call/incoming | Incoming call webhook — triggers Nyra to answer |
-| POST | /call/end | Call end webhook — triggers post-call analysis |
-| WebSocket | /ws/call/{call_id} | Real-time bidirectional audio stream |
+| POST | /call/status, /webhooks/telephony | Call status webhook — triggers post-call analysis when the call ends |
+| POST | /call/sip/event | Call events from a local SIP bridge |
+| WebSocket | /ws/call/{call_id}/{token} | Real-time bidirectional audio stream |
 
 ### WhatsApp
 
 | Method | Endpoint | Description |
 |---|---|---|
-| GET | /whatsapp/webhook | Meta verification challenge handshake |
-| POST | /whatsapp/webhook | Receive inbound WhatsApp commands from owner |
+| GET | /webhooks/whatsapp | Meta verification challenge handshake |
+| POST | /webhooks/whatsapp | Receive inbound WhatsApp commands from owner |
 
 ### Dashboard
 
 | Method | Endpoint | Description |
 |---|---|---|
-| GET | /dashboard/calls | Paginated list of all call records |
-| GET | /dashboard/calls/{id} | Full detail including transcript for one call |
-| GET | /dashboard/metrics | Summary stats (total calls, priorities, spam count) |
+| POST | /api/dashboard/login | Exchange `DASHBOARD_TOKEN` for a session cookie |
+| GET | /api/dashboard/calls | Paginated list of all call records |
+| GET | /api/dashboard/calls/{id} | Full detail including transcript for one call |
+| GET | /api/dashboard/stats | Summary stats (total calls, priorities, spam count) |
 | GET | / | Serve the local HTML dashboard |
 | GET | /docs | Swagger UI (auto-generated) |
 
@@ -539,14 +576,16 @@ Nyra uses local SIP telephony as its base provider at zero recurring cost.
 1. Create an account at https://exotel.com and purchase a virtual number.
 2. In your Exotel App settings, set the **Answer URL** to your ngrok URL:
    ```
-   https://your-ngrok-url/call/incoming
+   https://your-ngrok-url/call/incoming?token=your_telephony_webhook_token
    ```
+   Nyra answers with the call's WebSocket address, so do not enter a fixed `wss://` URL.
 3. Fill in your `.env`:
    ```dotenv
    TELEPHONY_PROVIDER=exotel
    EXOTEL_ACCOUNT_SID=your_sid
    EXOTEL_API_KEY=your_key
    EXOTEL_API_TOKEN=your_token
+   TELEPHONY_WEBHOOK_TOKEN=your_telephony_webhook_token
    ```
 4. Expose your local server with ngrok:
    ```powershell
@@ -573,7 +612,10 @@ No real WhatsApp messages are sent.
    WHATSAPP_TOKEN=your_bearer_token
    WHATSAPP_PHONE_ID=your_phone_number_id
    WHATSAPP_RECIPIENT_NUMBER=919876543210
+   WHATSAPP_VERIFY_TOKEN=a_string_you_choose
+   WHATSAPP_APP_SECRET=your_meta_app_secret
    ```
+4. In the Meta console, set the webhook URL to `https://your-public-url/webhooks/whatsapp` with the same verify token.
 
 ### WhatsApp Command Interface
 
@@ -581,11 +623,10 @@ Send these commands from your WhatsApp to Nyra's number to control it remotely:
 
 | Command | Action |
 |---|---|
-| status | Get current Nyra operational status |
-| calls | List recent calls with caller and intent |
-| summary <id> | Get full summary for a specific call ID |
-| callback <number> | Mark a phone number for callback |
-| block <number> | Add a number to the spam blocklist |
+| CALL BACK | Create a callback task for the latest call needing attention |
+| IGNORE | Mark the latest call needing attention as handled |
+| REMIND <time> | Create a reminder task, e.g. `REMIND 10AM` |
+| TRANSFER | Acknowledge a transfer request (live transfer is not implemented yet) |
 
 ---
 
@@ -596,6 +637,8 @@ The local web dashboard at http://localhost:8000 provides a real-time call overv
 - **Metrics Cards** — Total calls handled, high-priority items, pending callbacks, spam blocked
 - **Recent Calls Table** — Caller name, phone number, timestamp, intent, priority badge (HIGH / MEDIUM / LOW / SPAM)
 - **Transcript Viewer** — Click the View button on any call row to read the full conversation transcript and extracted action items
+
+Without `DASHBOARD_TOKEN` the dashboard only works on the machine running Nyra. With it, the page asks for the token once and keeps you logged in for 7 days. Scripts can send `Authorization: Bearer <DASHBOARD_TOKEN>`.
 
 ---
 

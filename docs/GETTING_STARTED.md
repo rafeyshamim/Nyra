@@ -83,6 +83,8 @@ uvicorn app.main:app --reload
 1. Open your browser and go to:
    👉 **`http://localhost:8000`**
 
+   Opening it from another device or through a tunnel needs `DASHBOARD_TOKEN` in `.env`. Telephony and WhatsApp webhooks need their own secrets: see "Upgrading" in the README.
+
 2. **Dashboard Features**:
    - **Metrics Cards**: View total calls, high priority items, pending callbacks, and blocked spam.
    - **Recent Calls Table**: View caller names, phone numbers, call intents, and priority badges (`HIGH`, `MEDIUM`, `LOW`, `SPAM`).
@@ -98,7 +100,7 @@ To verify all components (LLM, STT, TTS, VAD, Database, WhatsApp Outbox, Telepho
 python -m pytest tests/
 ```
 
-All 25 test cases should pass cleanly!
+All test cases should pass cleanly!
 
 ---
 

@@ -1,6 +1,7 @@
 import logging
 from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, Depends, Query, HTTPException
+from fastapi import APIRouter, Depends, Query, HTTPException, Request, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -8,9 +9,46 @@ from sqlalchemy.orm import selectinload
 from app.database.session import get_db_session
 from app.database.models import Call, Contact, Message, Task
 from app.contacts.service import ContactService
+from app.config.settings import settings
+from app.security import (
+    DASHBOARD_COOKIE,
+    DASHBOARD_SESSION_SECONDS,
+    create_dashboard_session,
+    require_dashboard_access,
+    safe_equals,
+)
 
 logger = logging.getLogger("nyra.api.dashboard")
-router = APIRouter(prefix="/api/dashboard", tags=["Dashboard API"])
+router = APIRouter(
+    prefix="/api/dashboard",
+    tags=["Dashboard API"],
+    dependencies=[Depends(require_dashboard_access)],
+)
+# Separate router: logging in is the one dashboard call that works without access.
+login_router = APIRouter(prefix="/api/dashboard", tags=["Dashboard API"])
+
+
+class LoginRequest(BaseModel):
+    token: str = Field(max_length=512)
+
+
+@login_router.post("/login")
+async def login(payload: LoginRequest, request: Request, response: Response):
+    """Exchange DASHBOARD_TOKEN for an HttpOnly session cookie."""
+    if not safe_equals(payload.token.strip(), settings.dashboard_token):
+        logger.warning("Failed dashboard login attempt.")
+        raise HTTPException(status_code=401, detail="Invalid dashboard token")
+
+    is_https = "https" in (request.url.scheme, request.headers.get("x-forwarded-proto", "").lower())
+    response.set_cookie(
+        DASHBOARD_COOKIE,
+        create_dashboard_session(),
+        max_age=DASHBOARD_SESSION_SECONDS,
+        httponly=True,
+        samesite="strict",
+        secure=is_https,
+    )
+    return {"status": "ok"}
 
 
 @router.get("/stats")

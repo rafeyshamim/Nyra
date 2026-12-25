@@ -1,6 +1,6 @@
 import logging
 import uuid
-import json
+import re
 import datetime
 from typing import Dict, Any, Optional
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends, Request, HTTPException, status
@@ -18,6 +18,7 @@ from app.postcall.analyzer import PostCallProcessor
 from app.telephony.exotel import ExotelAgentStreamProvider
 from app.telephony.sip import SIPTelephonyProvider
 from app.config.settings import settings
+from app.security import consume_stream_token, create_stream_token, safe_equals
 from app.contacts.resolver import CallerResolver
 from app.conversation.state import CallSession
 from app.database.models import Call, Message
@@ -35,6 +36,10 @@ sip_provider = SIPTelephonyProvider()
 
 # Registry of active call metadata indexed by call_id / CallSid
 active_calls: Dict[str, Dict[str, Any]] = {}
+
+# Call IDs end up in URLs, XML and the dashboard, so only plain identifier characters are accepted.
+CALL_ID_PATTERN = re.compile(r"[A-Za-z0-9._:@+=~-]{1,128}")
+MAX_WS_MESSAGE_CHARS = 1024 * 1024
 
 
 async def get_or_create_call_record(db: AsyncSession, call_id: str, phone_number: str, status_str: str = "ringing") -> Call:
@@ -110,21 +115,25 @@ async def finalize_call_session(call_id: str, db: AsyncSession, session: Optiona
 
 
 def verify_webhook_auth(request: Request, data: Dict[str, Any]):
-    """Verify telephony webhook token if TELEPHONY_WEBHOOK_TOKEN setting is configured."""
+    """Verify the telephony webhook token; without a configured token every request is rejected."""
     expected_token = settings.telephony_webhook_token
     if not expected_token:
-        return
+        if settings.allow_insecure_webhooks:
+            logger.warning("TELEPHONY_WEBHOOK_TOKEN is not set; accepting webhook (ALLOW_INSECURE_WEBHOOKS=true).")
+            return
+        logger.error("Rejected telephony webhook: TELEPHONY_WEBHOOK_TOKEN is not set.")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="TELEPHONY_WEBHOOK_TOKEN is not configured on the server",
+        )
 
-    auth_header = request.headers.get("x-webhook-token") or request.headers.get("authorization", "")
-    token_param = data.get("token") or data.get("webhook_token")
-
-    provided_token = ""
-    if auth_header:
-        provided_token = auth_header.replace("Bearer ", "").strip()
-    elif token_param:
-        provided_token = str(token_param).strip()
-
-    if provided_token != expected_token:
+    candidates = [
+        request.headers.get("x-webhook-token"),
+        request.headers.get("authorization", "").replace("Bearer ", "", 1),
+        data.get("token"),
+        data.get("webhook_token"),
+    ]
+    if not any(safe_equals(str(c).strip(), expected_token) for c in candidates if c):
         logger.warning(f"Unauthorized telephony webhook request from {request.client.host if request.client else 'unknown'}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -159,7 +168,7 @@ async def parse_incoming_request(request: Request) -> Dict[str, Any]:
 
 def extract_call_id_and_number(data: Dict[str, Any]) -> tuple[str, str]:
     """Extract call_id and caller phone number from parsed payload."""
-    call_id = (
+    call_id = str(
         data.get("CallSid")
         or data.get("call_id")
         or data.get("sid")
@@ -167,14 +176,17 @@ def extract_call_id_and_number(data: Dict[str, Any]) -> tuple[str, str]:
         or f"call_{uuid.uuid4().hex[:10]}"
     )
 
-    phone_number = (
+    if not CALL_ID_PATTERN.fullmatch(call_id):
+        raise HTTPException(status_code=400, detail="Invalid call ID")
+
+    phone_number = str(
         data.get("From")
         or data.get("Caller")
         or data.get("phone_number")
         or data.get("from_number")
         or data.get("CallerNumber")
         or ""
-    )
+    ).strip()[:30]
 
     if phone_number and not phone_number.startswith("+") and phone_number.isdigit():
         if len(phone_number) == 10:
@@ -185,14 +197,33 @@ def extract_call_id_and_number(data: Dict[str, Any]) -> tuple[str, str]:
     return call_id, phone_number
 
 
+def build_stream_url(call_id: str) -> str:
+    """Build the media stream URL, including a token that only this call can use once.
+
+    The token is a path segment because Twilio drops query strings from <Stream> URLs and
+    Exotel turns them into custom parameters that arrive after the connection is open.
+    """
+    base_url = settings.public_base_url.rstrip("/")
+    if base_url.startswith("https://"):
+        ws_base = base_url.replace("https://", "wss://", 1)
+    elif base_url.startswith("http://"):
+        ws_base = base_url.replace("http://", "ws://", 1)
+    else:
+        ws_base = f"wss://{base_url}"
+    return f"{ws_base}/ws/call/{call_id}/{create_stream_token(call_id)}"
+
+
 @router.api_route("/call/sip/event", methods=["POST"])
 async def handle_sip_call_event(request: Request, db: AsyncSession = Depends(get_db_session)):
     """SIP event handler route for call lifecycle updates."""
     data = await parse_incoming_request(request)
+    verify_webhook_auth(request, data)
     call_id, phone_number = extract_call_id_and_number(data)
-    event_type = data.get("event", "ringing").lower()
+    event_type = str(data.get("event") or "ringing").lower()
 
     logger.info(f"SIP Call Event: call_id={call_id}, event={event_type}, phone={phone_number}")
+
+    response = {"status": "accepted", "call_id": call_id, "event": event_type}
 
     if event_type in ["ringing", "invite"]:
         caller_ctx = await CallerResolver.resolve_caller_context(db, phone_number)
@@ -210,6 +241,7 @@ async def handle_sip_call_event(request: Request, db: AsyncSession = Depends(get
             "provider": "sip",
         }
         await get_or_create_call_record(db, call_id, phone_number, status_str="ringing")
+        response["websocket_url"] = build_stream_url(call_id)
 
     elif event_type in ["answered", "in-progress", "ack"]:
         if call_id in active_calls:
@@ -226,7 +258,7 @@ async def handle_sip_call_event(request: Request, db: AsyncSession = Depends(get
             active_calls[call_id]["status"] = "failed"
         await get_or_create_call_record(db, call_id, phone_number, status_str="failed")
 
-    return {"status": "accepted", "call_id": call_id, "event": event_type}
+    return response
 
 
 @router.api_route("/call/incoming", methods=["GET", "POST"])
@@ -256,24 +288,18 @@ async def handle_incoming_call(request: Request, db: AsyncSession = Depends(get_
     }
     await get_or_create_call_record(db, call_id, phone_number, status_str="ringing")
 
-    base_url = settings.public_base_url.rstrip("/")
-    if base_url.startswith("https://"):
-        ws_base = base_url.replace("https://", "wss://", 1)
-    elif base_url.startswith("http://"):
-        ws_base = base_url.replace("http://", "ws://", 1)
-    else:
-        ws_base = f"wss://{base_url}"
-
-    ws_url = f"{ws_base}/ws/call/{call_id}"
+    ws_url = build_stream_url(call_id)
 
     accept_header = request.headers.get("accept", "").lower()
-    if "application/json" in accept_header:
+    # Exotel's dynamic stream URL lookup expects a JSON object, not XML.
+    if "application/json" in accept_header or settings.telephony_provider.lower() == "exotel":
         return JSONResponse(
             content={
                 "status": "accepted",
                 "call_id": call_id,
                 "phone_number": phone_number,
                 "websocket_url": ws_url,
+                "url": ws_url,  # Field read by Exotel's dynamic stream URL lookup
                 "select": {
                     "stream": {
                         "url": ws_url
@@ -305,7 +331,7 @@ async def handle_telephony_event(request: Request, db: AsyncSession = Depends(ge
     data = await parse_incoming_request(request)
     verify_webhook_auth(request, data)
     call_id, phone_number = extract_call_id_and_number(data)
-    event_type = (
+    event_type = str(
         data.get("EventType")
         or data.get("event")
         or data.get("Status")
@@ -313,7 +339,7 @@ async def handle_telephony_event(request: Request, db: AsyncSession = Depends(ge
         or "unknown"
     ).lower()
 
-    logger.info(f"Telephony event received: call_id={call_id}, event={event_type}, data={data}")
+    logger.info(f"Telephony event received: call_id={call_id}, event={event_type}")
 
     call_entry = active_calls.get(call_id)
 
@@ -361,13 +387,19 @@ async def handle_telephony_event(request: Request, db: AsyncSession = Depends(ge
     return {"status": "accepted", "call_id": call_id, "event": event_type}
 
 
-@router.websocket("/ws/call/{call_id}")
+@router.websocket("/ws/call/{call_id}/{token}")
 async def websocket_call_stream(
     websocket: WebSocket,
     call_id: str,
+    token: str,
     db: AsyncSession = Depends(get_db_session),
 ):
     """Bidirectional WebSocket voice stream for phone calls."""
+    if not consume_stream_token(call_id, token):
+        logger.warning("Rejected call stream: invalid, expired or already used token.")
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
     await websocket.accept()
     logger.info(f"WebSocket connected for call_id={call_id}")
 
@@ -414,7 +446,15 @@ async def websocket_call_stream(
     try:
         while True:
             raw_msg = await websocket.receive_text()
-            event_type, stream_sid, pcm_bytes = exotel_provider.parse_websocket_event(raw_msg)
+            if len(raw_msg) > MAX_WS_MESSAGE_CHARS:
+                logger.warning(f"[{call_id}] Stream message too large; closing connection.")
+                await websocket.close(code=status.WS_1009_MESSAGE_TOO_BIG)
+                break
+            try:
+                event_type, stream_sid, pcm_bytes = exotel_provider.parse_websocket_event(raw_msg)
+            except (ValueError, TypeError, AttributeError) as e:
+                logger.warning(f"[{call_id}] Skipping malformed stream message ({type(e).__name__}).")
+                continue
             active_stream_id = stream_sid or call_id
 
             if not greeting_sent and (event_type in ["start", "connected"] or (event_type == "media" and active_stream_id)):
