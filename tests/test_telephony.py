@@ -4,7 +4,12 @@ from app.main import app
 from app.telephony.exotel import ExotelAgentStreamProvider
 from app.telephony.android_gateway import AndroidGatewayTelephonyProvider
 
-client = TestClient(app)
+client = TestClient(
+    app,
+    base_url="http://localhost",
+    client=("127.0.0.1", 50000),
+    headers={"X-Webhook-Token": "test-webhook-token"},
+)
 
 
 def test_health_endpoint():
@@ -18,7 +23,7 @@ def test_health_endpoint():
 
 def test_whatsapp_webhook_verification():
     response = client.get("/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=&hub.challenge=challenge123")
-    assert response.status_code in [200, 403]
+    assert response.status_code == 403
 
 
 def test_exotel_provider_media_formatting():
@@ -184,7 +189,7 @@ async def test_call_status_stale_call_recovery():
 
     req = MagicMock(spec=Request)
     req.query_params = {}
-    req.headers = {"content-type": "application/json"}
+    req.headers = {"content-type": "application/json", "x-webhook-token": "test-webhook-token"}
     req.json = AsyncMock(return_value={"CallSid": call_id, "Status": "completed"})
 
     with pytest.MonkeyPatch.context() as mp:
@@ -221,7 +226,7 @@ async def test_call_status_defers_finalization_when_ws_active():
 
     req = MagicMock(spec=Request)
     req.query_params = {}
-    req.headers = {"content-type": "application/json"}
+    req.headers = {"content-type": "application/json", "x-webhook-token": "test-webhook-token"}
     req.json = AsyncMock(return_value={"CallSid": call_id, "Status": "completed"})
 
     with pytest.MonkeyPatch.context() as mp:
@@ -292,7 +297,7 @@ def test_webhook_token_authentication(monkeypatch):
     payload = {"CallSid": "auth_call_1", "From": "+919800000000"}
 
     # Unauthorized request (no token)
-    res_unauth = client.post("/call/incoming", json=payload)
+    res_unauth = client.post("/call/incoming", json=payload, headers={"X-Webhook-Token": ""})
     assert res_unauth.status_code == 401
 
     # Authorized request with header token

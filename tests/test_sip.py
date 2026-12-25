@@ -6,7 +6,7 @@ from app.main import app
 from app.telephony.sip import SIPTelephonyProvider, RTPPacket
 from app.audio.codecs import pcm16_to_mulaw, mulaw_to_pcm16
 
-client = TestClient(app)
+client = TestClient(app, headers={"X-Webhook-Token": "test-webhook-token"})
 
 
 def test_sip_provider_initialization():

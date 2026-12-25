@@ -10,7 +10,7 @@ def setup_test_db():
     asyncio.run(init_db())
 
 
-client = TestClient(app)
+client = TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000))
 
 
 def test_serve_dashboard_ui():

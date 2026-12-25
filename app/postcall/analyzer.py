@@ -145,9 +145,12 @@ class PostCallProcessor:
             duration_seconds=call_session.duration_seconds,
         )
 
-        recipient_num = settings.whatsapp_recipient_number or call_session.phone_number
+        # The summary is for the owner only: never fall back to the caller's number.
+        recipient_num = settings.whatsapp_recipient_number
 
-        if existing_outbox:
+        if not recipient_num:
+            logger.warning("WHATSAPP_RECIPIENT_NUMBER is not set; no call summary will be sent.")
+        elif existing_outbox:
             existing_outbox.recipient = recipient_num
             existing_outbox.payload = formatted_summary
         else:
@@ -161,6 +164,6 @@ class PostCallProcessor:
 
         await session.commit()
         await session.refresh(call_record)
-        logger.info(f"[{call_session.call_id}] Post-call record saved. Outbox notification enqueued.")
+        logger.info(f"[{call_session.call_id}] Post-call record saved.")
 
         return call_record, analysis

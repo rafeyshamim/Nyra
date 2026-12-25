@@ -13,10 +13,12 @@ class AudioStreamBuffer:
         sample_rate: int = 16000,
         silence_threshold_ms: int = 600,
         min_speech_duration_ms: int = 300,
+        max_speech_duration_ms: int = 60_000,
     ):
         self.sample_rate = sample_rate
         self.silence_threshold_ms = silence_threshold_ms
         self.min_speech_duration_ms = min_speech_duration_ms
+        self.max_speech_duration_ms = max_speech_duration_ms
         self.vad = VADDetector(mode=3, sample_rate=sample_rate)
 
         self.buffer = bytearray()
@@ -46,6 +48,11 @@ class AudioStreamBuffer:
                 self.speech_buffer.extend(frame)
                 self.speech_duration_ms += self.vad.frame_duration_ms
                 self.silence_duration_ms = 0
+
+                # Constant noise never reaches the silence threshold; end the turn anyway.
+                if self.speech_duration_ms >= self.max_speech_duration_ms:
+                    completed_speech = bytes(self.speech_buffer)
+                    self.reset()
             else:
                 if self.is_speaking:
                     self.speech_buffer.extend(frame)
